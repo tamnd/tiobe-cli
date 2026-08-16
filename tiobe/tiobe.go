@@ -1,10 +1,4 @@
-// Package tiobe is the library behind the tiobe command line:
-// the HTTP client, request shaping, and the typed data models for tiobe.
-//
-// The Client here is the spine every command shares. It sets a real
-// User-Agent, paces requests so a busy session stays polite, and retries the
-// transient failures (429 and 5xx) that any public site throws under load.
-// Build your endpoint calls and JSON decoding on top of it.
+// Package tiobe is the library behind the tiobe CLI.
 package tiobe
 
 import (
@@ -12,41 +6,125 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
 	"time"
 )
 
-// DefaultUserAgent identifies the client to tiobe. A real, honest
-// User-Agent is both polite and the thing most likely to keep you unblocked.
-const DefaultUserAgent = "tiobe/dev (+https://github.com/tamnd/tiobe-cli)"
+const DefaultUserAgent = "tiobe-cli/dev (+https://github.com/tamnd/tiobe-cli)"
 
-// Client talks to tiobe over HTTP.
-type Client struct {
-	HTTP      *http.Client
+type Config struct {
+	BaseURL   string
+	Rate      time.Duration
+	Timeout   time.Duration
+	Retries   int
 	UserAgent string
-	// Rate is the minimum gap between requests. Zero means no pacing.
-	Rate    time.Duration
-	Retries int
-
-	last time.Time
 }
 
-// NewClient returns a Client with sensible defaults: a 30s timeout, a 200ms
-// minimum gap between requests, and five retries on transient errors.
-func NewClient() *Client {
-	return &Client{
-		HTTP:      &http.Client{Timeout: 30 * time.Second},
+func DefaultConfig() Config {
+	return Config{
+		BaseURL:   "https://www.tiobe.com",
+		Rate:      500 * time.Millisecond,
+		Timeout:   30 * time.Second,
+		Retries:   3,
 		UserAgent: DefaultUserAgent,
-		Rate:      200 * time.Millisecond,
-		Retries:   5,
 	}
 }
 
-// Get fetches url and returns the response body. It paces and retries according
-// to the client's settings. The caller owns nothing extra; the body is read
-// fully and closed here.
-func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
+type Client struct {
+	cfg  Config
+	http *http.Client
+	last time.Time
+}
+
+func NewClient(cfg Config) *Client {
+	return &Client{
+		cfg:  cfg,
+		http: &http.Client{Timeout: cfg.Timeout},
+	}
+}
+
+var (
+	tableRe = regexp.MustCompile(`(?s)<table[^>]+id="([\w-]+)"[^>]*>(.*?)</table>`)
+	rowRe   = regexp.MustCompile(`(?s)<tr[^>]*>(.*?)</tr>`)
+	cellRe  = regexp.MustCompile(`(?s)<td[^>]*>(.*?)</td>`)
+	tagRe   = regexp.MustCompile(`<[^>]+>`)
+)
+
+func cleanCell(s string) string {
+	return strings.TrimSpace(tagRe.ReplaceAllString(s, ""))
+}
+
+// Index fetches the TIOBE programming language index page and returns
+// entries from the top-20 table and the "other" (21-70) table.
+func (c *Client) Index(ctx context.Context) ([]*Entry, error) {
+	body, err := c.get(ctx, c.cfg.BaseURL+"/tiobe-index/")
+	if err != nil {
+		return nil, err
+	}
+	html := string(body)
+
+	tables := make(map[string]string)
+	for _, m := range tableRe.FindAllStringSubmatch(html, -1) {
+		tables[m[1]] = m[2]
+	}
+
+	var entries []*Entry
+	rank := 0
+
+	// Top 20 table: cols = currentRank, prevRank, (icon), (icon), language, rating, change
+	if top, ok := tables["top20"]; ok {
+		for _, rowM := range rowRe.FindAllStringSubmatch(top, -1) {
+			cells := cellRe.FindAllStringSubmatch(rowM[1], -1)
+			if len(cells) < 7 {
+				continue
+			}
+			cur, err := strconv.Atoi(cleanCell(cells[0][1]))
+			if err != nil {
+				continue
+			}
+			rank++
+			e := &Entry{
+				Rank:     cur,
+				PrevRank: cleanCell(cells[1][1]),
+				Language: cleanCell(cells[4][1]),
+				Rating:   cleanCell(cells[5][1]),
+				Change:   cleanCell(cells[6][1]),
+			}
+			entries = append(entries, e)
+		}
+	}
+
+	// Other (21–70) table: cols = rank, language, rating
+	if other, ok := tables["otherPL"]; ok {
+		for _, rowM := range rowRe.FindAllStringSubmatch(other, -1) {
+			cells := cellRe.FindAllStringSubmatch(rowM[1], -1)
+			if len(cells) < 3 {
+				continue
+			}
+			cur, err := strconv.Atoi(cleanCell(cells[0][1]))
+			if err != nil {
+				continue
+			}
+			rank++
+			e := &Entry{
+				Rank:     cur,
+				PrevRank: "",
+				Language: cleanCell(cells[1][1]),
+				Rating:   cleanCell(cells[2][1]),
+				Change:   "",
+			}
+			entries = append(entries, e)
+		}
+	}
+
+	return entries, nil
+}
+
+func (c *Client) get(ctx context.Context, url string) ([]byte, error) {
 	var lastErr error
-	for attempt := 0; attempt <= c.Retries; attempt++ {
+	for attempt := 0; attempt <= c.cfg.Retries; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
@@ -66,15 +144,15 @@ func (c *Client) Get(ctx context.Context, url string) ([]byte, error) {
 	return nil, fmt.Errorf("get %s: %w", url, lastErr)
 }
 
-func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, err error) {
+func (c *Client) do(ctx context.Context, url string) ([]byte, bool, error) {
 	c.pace()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, false, err
 	}
-	req.Header.Set("User-Agent", c.UserAgent)
+	req.Header.Set("User-Agent", c.cfg.UserAgent)
 
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return nil, true, err
 	}
@@ -86,7 +164,6 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	if resp.StatusCode != http.StatusOK {
 		return nil, false, fmt.Errorf("http %d", resp.StatusCode)
 	}
-
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, true, err
@@ -94,12 +171,11 @@ func (c *Client) do(ctx context.Context, url string) (body []byte, retry bool, e
 	return b, false, nil
 }
 
-// pace blocks until at least Rate has passed since the previous request.
 func (c *Client) pace() {
-	if c.Rate <= 0 {
+	if c.cfg.Rate <= 0 {
 		return
 	}
-	if wait := c.Rate - time.Since(c.last); wait > 0 {
+	if wait := c.cfg.Rate - time.Since(c.last); wait > 0 {
 		time.Sleep(wait)
 	}
 	c.last = time.Now()
@@ -111,4 +187,22 @@ func backoff(attempt int) time.Duration {
 		d = 5 * time.Second
 	}
 	return d
+}
+
+// Stats returns aggregate statistics about the current TIOBE index.
+func (c *Client) Stats(ctx context.Context) (*Info, error) {
+	entries, err := c.Index(ctx)
+	if err != nil {
+		return nil, err
+	}
+	top := ""
+	if len(entries) > 0 {
+		top = entries[0].Language
+	}
+	return &Info{
+		TotalLanguages: len(entries),
+		TopLanguage:    top,
+		SiteURL:        c.cfg.BaseURL,
+		IndexURL:       c.cfg.BaseURL + "/tiobe-index/",
+	}, nil
 }
